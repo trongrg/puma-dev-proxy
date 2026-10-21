@@ -35,10 +35,46 @@ begin
 
       project_path, display_name = find_project_path(host)
       unless project_path && Dir.exist?(project_path)
-        return [404, { 'content-type' => 'text/plain' }, ["Project not found: #{host}"]]
+        return [404, { 'content-type' => 'text/plain' }, ["Project not found: #{display_name} (#{host}) with path \"#{project_path}\""]]
       end
 
-      port = get_stable_port(display_name)
+      port = nil
+      overmind_socket = SOCK_FILE_NAME
+
+      env_file = File.join(project_path, '.overmind.env')
+      if File.exist?(env_file)
+        File.readlines(env_file).each do |line|
+          if line.match(/^PORT\s*=\s*(\d+)/)
+            port = $1.to_i
+          elsif line.match(/^OVERMIND_SOCKET\s*=\s*['"]?([^'"\s]+)['"]?/)
+            overmind_socket = $1
+          end
+        end
+      end
+
+      if port.nil?
+        ['Procfile.dev', 'Procfile'].each do |file|
+          pf = File.join(project_path, file)
+          next unless File.exist?(pf)
+          
+          content = File.read(pf)
+          break if content.include?('$PORT') || content.include?('${PORT}')
+
+          if content.match(/(?:-p|--port|PORT=)\s*(\d+)/)
+            port = $1.to_i
+            break
+          end
+        end
+      end
+
+      if port.nil?
+        port_file = File.join(project_path, '.overmind.port')
+        port = if File.exist?(port_file) && (p = File.read(port_file).strip.to_i) > 0
+                 p
+               else
+                 get_stable_port(display_name)
+               end
+      end
 
       # 1. Fast Path
       unless port_open?(port, timeout: 0.05)
@@ -47,7 +83,7 @@ begin
           lock_file.flock(File::LOCK_EX)
           begin
              unless port_open?(port, timeout: 0.1)
-                restart_overmind(project_path, port)
+                restart_overmind(project_path, port, overmind_socket)
              end
           ensure
             lock_file.flock(File::LOCK_UN)
@@ -76,19 +112,20 @@ begin
 
       headers = {}
       env.each do |k, v|
-        next unless k.start_with?('HTTP_')
+        next unless k.start_with?('HTTP_') || k == 'CONTENT_TYPE'
         key = k.sub(/^HTTP_/, '').split('_').map(&:capitalize).join('-')
 
         # [FIX] Filter Host/Origin/Referer so we can spoof them below
-        next if key =~ /^(Host|Connection|Keep-Alive|Transfer-Encoding|Content-Length|Accept-Encoding|Origin|Referer)$/i
+        # next if key =~ /^(Host|Origin|Referer|Accept-Encoding)$/i
+        next if key =~ /^(Accept-Encoding)$/i
         headers[key] = v
       end
 
       # [FIX] Spoof Metro/Expo Security Checks
       # Metro expects requests to come from localhost.
-      headers['Host']    = "127.0.0.1:#{port}"
-      headers['Origin']  = "http://127.0.0.1:#{port}"
-      headers['Referer'] = "http://127.0.0.1:#{port}#{path}"
+      # headers['Host']    = "127.0.0.1:#{port}"
+      # headers['Origin']  = "http://127.0.0.1:#{port}"
+      # headers['Referer'] = "http://127.0.0.1:#{port}#{path}"
 
       # Still pass original IP so Rails apps know the real client info
       headers['X-Forwarded-For'] = request.ip
@@ -116,11 +153,7 @@ begin
           rack_headers[k] = v
         end
 
-        # Metro often returns Access-Control-Allow-Origin: http://127.0.0.1...
-        # We need to overwrite that to match the browser's .test domain
-        if rack_headers['access-control-allow-origin']
-           rack_headers['access-control-allow-origin'] = "http://#{request.host}"
-        end
+        rack_headers['access-control-allow-origin'] = "*"
 
         raw_body = response.body || ""
 
@@ -217,9 +250,9 @@ begin
     end
 
     # --- OVERMIND MGMT ---
-    def restart_overmind(path, port)
+    def restart_overmind(path, port, overmind_socket)
       kill_stale_process(path)
-      delete_socket_file(path)
+      delete_socket_file(path, overmind_socket)
 
       cmd = ["overmind", "start", "-p", port.to_s]
       pid = Process.spawn(
@@ -252,8 +285,8 @@ begin
     rescue Errno::ESRCH; false; rescue Errno::EPERM; true
     end
 
-    def delete_socket_file(path)
-      sock_file = File.join(path, SOCK_FILE_NAME)
+    def delete_socket_file(path, overmind_socket = SOCK_FILE_NAME)
+      sock_file = File.expand_path(overmind_socket, path)
       File.delete(sock_file) if File.exist?(sock_file)
     end
 
@@ -268,9 +301,10 @@ begin
     end
 
     def find_project_path(host)
-      clean_name = host.gsub(/#{Regexp.escape(TLD)}$/, '')
+      clean_name = host.gsub(/#{Regexp.escape(TLD)}$/, '').gsub('local', '')
       parts = clean_name.split('.')
       [ File.join(CODE_ROOT, *parts), File.join(CODE_ROOT, *parts.reverse), File.join(CODE_ROOT, clean_name) ].each do |p|
+        puts [p, clean_name]
         return [p, clean_name] if Dir.exist?(p)
       end
       [nil, clean_name]
